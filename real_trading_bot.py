@@ -2,6 +2,7 @@ import time
 import pickle
 import pandas as pd
 import numpy as np
+import threading
 
 # -------------------- Configuration --------------------
 CSV_PATH = "live_data.csv"  # Your existing CSV file being updated by the other program
@@ -14,6 +15,7 @@ FEE_RATE = 0.001
 SLIPPAGE_PCT = 0.002
 SL_PCT = 0.03  # 3% stop loss
 TP_PCT = 0.06  # 6% take profit
+manual_command = None
 
 # Model input columns
 INPUT_COLUMNS = [
@@ -87,19 +89,19 @@ def prepare_features_for_prediction(data, window_size):
 
 def execute_trade(action, current_price, balance, position):
     """
-    Execute trade based on model prediction
-    action: 0=BUY, 1=HOLD, 2=SELL
-    Returns: updated balance, updated position, trade_info
+    Execute trade logic on each price tick.
+    action: 0=BUY/LONG, 1=HOLD, 2=SELL/SHORT
+    Returns: updated balance, updated position, trade_info, should_open_next_tick
     """
     trade_info = None
-    
-    # Check if we have an open position and need to manage it
+    should_open_next_tick = False
+
+    # --- 1. Handle an open position ---
     if position is not None:
-        # For now, we'll use simple logic - can be extended with SL/TP monitoring
-        if action == 1:  # Hold - do nothing
-            return balance, position, None
-        
-        # Close position if signal changes
+        if action == 1:
+            # HOLD: Do nothing, stay in position
+            return balance, position, None, False
+        # Action flip: closing current position if needed
         if (position['type'] == 'long' and action == 2) or \
            (position['type'] == 'short' and action == 0):
             # Close position
@@ -109,10 +111,8 @@ def execute_trade(action, current_price, balance, position):
             else:
                 exit_price = current_price * (1 + SLIPPAGE_PCT)
                 pnl = position['size'] * (position['entry_price'] - exit_price)
-            
             fee = abs(exit_price * position['size']) * FEE_RATE
             balance += pnl - fee
-            
             trade_info = {
                 'action': 'close',
                 'type': position['type'],
@@ -122,8 +122,13 @@ def execute_trade(action, current_price, balance, position):
                 'balance': balance
             }
             position = None
-    
-    # Open new position if none exists
+            # REQUEST to open next tick (will take action again next loop)
+            return balance, position, trade_info, True
+
+        # If no flip and not holding, just return
+        return balance, position, None, False
+
+    # --- 2. If no open position: check for new trade (after a close or initially) ---
     if position is None:
         if action == 0:  # BUY/LONG
             sl_price = current_price * (1 - SL_PCT)
@@ -132,7 +137,6 @@ def execute_trade(action, current_price, balance, position):
             entry_price = current_price * (1 + SLIPPAGE_PCT)
             fee = abs(entry_price * size) * FEE_RATE
             balance -= fee
-            
             position = {
                 'type': 'long',
                 'entry_price': entry_price,
@@ -141,7 +145,6 @@ def execute_trade(action, current_price, balance, position):
                 'size': size,
                 'entry_time': pd.Timestamp.now()
             }
-            
             trade_info = {
                 'action': 'open',
                 'type': 'long',
@@ -151,7 +154,6 @@ def execute_trade(action, current_price, balance, position):
                 'tp': position['take_profit'],
                 'balance': balance
             }
-            
         elif action == 2:  # SELL/SHORT
             sl_price = current_price * (1 + SL_PCT)
             risk_amount = balance * RISK_PER_TRADE
@@ -159,7 +161,6 @@ def execute_trade(action, current_price, balance, position):
             entry_price = current_price * (1 - SLIPPAGE_PCT)
             fee = abs(entry_price * size) * FEE_RATE
             balance -= fee
-            
             position = {
                 'type': 'short',
                 'entry_price': entry_price,
@@ -168,7 +169,6 @@ def execute_trade(action, current_price, balance, position):
                 'size': size,
                 'entry_time': pd.Timestamp.now()
             }
-            
             trade_info = {
                 'action': 'open',
                 'type': 'short',
@@ -178,8 +178,20 @@ def execute_trade(action, current_price, balance, position):
                 'tp': position['take_profit'],
                 'balance': balance
             }
-    
-    return balance, position, trade_info
+    return balance, position, trade_info, False
+
+def input_thread():
+    global manual_command
+    while True:
+        cmd = input("MANUAL CMD (buy/sell/hold/clear): ").strip().lower()
+        if cmd in ["buy", "sell", "hold"]:
+            manual_command = cmd
+            print(f"[Manual override set: {cmd.upper()}]")
+        elif cmd == "clear":
+            manual_command = None
+            print("[Manual override cleared]")
+
+
 
 # -------------------- Main Trading Loop --------------------
 def live_trading_loop():
@@ -188,6 +200,8 @@ def live_trading_loop():
     position = None
     trade_count = 0
     last_timestamp = None
+    pending_open = False
+    pending_action = None
     
     print(f"\n{'='*60}")
     print(f"Starting Live Trading Bot")
@@ -209,7 +223,6 @@ def live_trading_loop():
                 continue
             
             last_timestamp = current_timestamp
-            
             print(f"\n[{pd.Timestamp.now()}] New candle detected: {current_timestamp}")
             
             # Check if we have enough data
@@ -228,19 +241,42 @@ def live_trading_loop():
             
             # Get model prediction
             output = forward_pass(features, best_chromosome, WINDOW_SIZE)
-            action = int(np.argmax(output))
+            model_action = int(np.argmax(output))
             action_names = ["BUY/LONG", "HOLD", "SELL/SHORT"]
             
             # Get current price
             current_price = float(df['Close'].iloc[-1])
             
             print(f"Model Output: {output}")
-            print(f"Predicted Action: {action_names[action]}")
+            print(f"Predicted Action: {action_names[model_action]}")
             print(f"Current BTC Price: ${current_price:.2f}")
             print(f"Current Balance: ${balance:.2f}")
             
-            # Execute trade
-            balance, position, trade_info = execute_trade(action, current_price, balance, position)
+            # Apply manual override if set
+            global manual_command
+            if manual_command is not None:
+                action = {"buy":0, "hold":1, "sell":2}[manual_command]
+                print(f"Manual override action: {action_names[action]}")
+            else:
+                # Determine which action to use (pending open defers new opens)
+                if pending_open:
+                    action = pending_action
+                    pending_open = False
+                    print(f"Pending open action triggered: {action_names[action]}")
+                else:
+                    action = model_action
+            
+            # Execute trade with chosen action
+            balance, position, trade_info, should_open_next_tick = execute_trade(
+                action, current_price, balance, position)
+            
+            # If close happened and we should open new position next tick, setup pending open
+            if should_open_next_tick:
+                if action == 0:  # Just closed LONG, next open SHORT
+                    pending_action = 2
+                elif action == 2:  # Just closed SHORT, next open LONG
+                    pending_action = 0
+                pending_open = True
             
             # Log trade if executed
             if trade_info:
@@ -283,4 +319,5 @@ def live_trading_loop():
 
 # -------------------- Run --------------------
 if __name__ == "__main__":
+    threading.Thread(target=input_thread, daemon=True).start()
     live_trading_loop()
